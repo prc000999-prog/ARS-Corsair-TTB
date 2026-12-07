@@ -1,4 +1,4 @@
--- Corsair Racing TTB - Server Rules dev17 (CSP online script)
+-- Corsair Racing TTB - Server Rules dev18 (CSP online script)
 -- Computes league rules on each client. The Corsair TTB app applies the
 -- KERS input override through the CSP Lua app API.
 --
@@ -37,7 +37,7 @@ pcall(function()
         grid = ac.StructItem.int16(),
         laps = ac.StructItem.int16(),      -- boost laps left (-1 unknown)
         seconds = ac.StructItem.int16(),   -- tenths of a second left this lap (-1 none)
-        state = ac.StructItem.int16(),     -- 1 ready 2 lap spent 3 race spent 4 locked 5 no TTB 6 waiting
+        state = ac.StructItem.int16(),     -- 1 ready 2 lap spent 3 race spent 4 locked 5 no TTB 6 waiting 7 opening lap
         minSpeed = ac.StructItem.int16(),
         energyLimit = ac.StructItem.float(),
         blocked = ac.StructItem.boolean(),
@@ -109,7 +109,7 @@ local function update(dt)
     if not car or sim.isReplayActive then return end
     if limit == nil then
         limit = ttbLimit()
-        ac.log(string.format('Corsair TTB server rules dev17: %s, per-lap energy %.1f kJ', ac.getCarID(0) or '?', limit))
+        ac.log(string.format('Corsair TTB server rules dev18: %s, per-lap energy %.1f kJ', ac.getCarID(0) or '?', limit))
     end
     if limit <= 0 then publish(5, false) return end
 
@@ -133,12 +133,19 @@ local function update(dt)
     end
 
     local lap, kj = car.lapCount, car.kersCurrentKJ or 0
-    if entry.seconds then
-        if entry.timingLap ~= lap then entry.timingLap, entry.elapsed, entry.previous = lap, 0, 0 end
-        if kj > entry.previous then entry.elapsed = entry.elapsed + dt end
-        entry.previous = kj
+    -- lapCount is completed laps, so the race opens at zero.
+    -- Ignore any energy samples on the excluded lap for quota and timing.
+    if (lap or 0) < 1 then
+        publish(7, true, entry.laps, entry.seconds, entry.speed)
+        return
     end
-    if entry.boostLap ~= lap and kj > 0 and entry.used < entry.laps then
+    if entry.timingLap ~= lap then
+        entry.timingLap, entry.elapsed, entry.previous = lap, 0, kj
+    end
+    local deploying = kj > entry.previous
+    if deploying then entry.elapsed = entry.elapsed + dt end
+    entry.previous = kj
+    if entry.boostLap ~= lap and deploying and entry.used < entry.laps then
         entry.boostLap, entry.used = lap, entry.used + 1
     end
 
@@ -153,7 +160,7 @@ local function update(dt)
     local blocked = lapSpent or timeSpent or nearLine or yellow or car.isInPitlane or car.isRetired
         or car.isRaceFinished or car.speedKmh < entry.speed or kj >= limit
 
-    local state = raceSpent and 3 or ((lapSpent or timeSpent) and 2 or 1)
+    local state = raceSpent and 3 or ((lapSpent or timeSpent or kj >= limit) and 2 or 1)
     local secondsLeft = entry.seconds and math.max(0, entry.seconds - entry.elapsed) or nil
     publish(state, blocked, entry.laps - entry.used, secondsLeft, entry.speed)
 end
