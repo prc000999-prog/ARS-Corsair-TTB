@@ -1,7 +1,6 @@
--- Corsair Racing TTB - Server Rules 1.0-dev (CSP online script)
--- The server sends this script to every player who joins, so the BTCC boost
--- allocation is applied to every car and nobody can opt out. It only limits
--- each player's own car: it never adds power and never touches other cars.
+-- Corsair Racing TTB - Server Rules dev17 (CSP online script)
+-- Computes league rules on each client. The Corsair TTB app applies the
+-- KERS input override through the CSP Lua app API.
 --
 -- Allocation by starting grid (from qualifying). The last row covers every
 -- lower grid slot. secondsPerLap -1 = only the car's own per-lap energy limit.
@@ -17,6 +16,15 @@ local RULES = {
 }
 local NO_BOOST_IN_QUALIFYING = true
 local NO_BOOST_UNDER_YELLOW = true
+-- Add exact car folder IDs here if the league uses TTB cars with custom names
+-- for their ERS files. They still need a positive per-lap energy limit.
+local TTB_CARS = {
+    cr_fordsaloon_btcc_2026 = true,
+    fr_bmw_btcc_2025 = true,
+    fr_toyota_btcc = true,
+    fr_hyundai_btcc = true,
+    bc_merc_a35_btcc = true,
+}
 
 -- -------------------------------------------------------------------------
 
@@ -24,15 +32,19 @@ local NO_BOOST_UNDER_YELLOW = true
 local status
 pcall(function()
     status = ac.connect({
-        ac.StructItem.key('CorsairTTB_server_v1'),
+        ac.StructItem.key('CorsairTTB_server_v2'),
         alive = ac.StructItem.int32(),
         grid = ac.StructItem.int16(),
         laps = ac.StructItem.int16(),      -- boost laps left (-1 unknown)
         seconds = ac.StructItem.int16(),   -- tenths of a second left this lap (-1 none)
         state = ac.StructItem.int16(),     -- 1 ready 2 lap spent 3 race spent 4 locked 5 no TTB 6 waiting
         minSpeed = ac.StructItem.int16(),
+        energyLimit = ac.StructItem.float(),
+        blocked = ac.StructItem.boolean(),
     }, false, ac.SharedNamespace.Shared)
 end)
+
+if not status then ac.warn('Corsair TTB server rules: shared status unavailable') end
 
 local function iniNumber(file, section, key)
     local ok, v = pcall(function() return ac.INIConfig.carData(0, file):get(section, key, 0) end)
@@ -43,33 +55,24 @@ local function iniString(file, section, key)
     return ok and type(v) == 'string' and v:lower() or ''
 end
 
--- Same TTB test as the Corsair Racing app.
 local function ttbLimit()
+    local energyLimit = iniNumber('ers.ini', 'KINETIC', 'MAX_KJ_PER_LAP')
+    if energyLimit <= 0 then return 0 end
+    if TTB_CARS[ac.getCarID(0) or ''] then return energyLimit end
     local curve = iniString('ers.ini', 'KINETIC', 'TORQUE_CURVE')
     if curve ~= 'ttb_torque.lut' and curve ~= 'hems_torque.lut' then return 0 end
     if iniNumber('ers.ini', 'KINETIC', 'DEFAULT_CONTROLLER') ~= 0 then return 0 end
     local name = iniString('ctrl_ers_1.ini', 'HEADER', 'NAME')
     if name ~= 'ttb in use' and name ~= 'hems in use' then return 0 end
-    return iniNumber('ers.ini', 'KINETIC', 'MAX_KJ_PER_LAP')
+    return energyLimit
 end
 
-local limit, gridPos, entry, flag
+local limit, gridPos, entry
 local beat = 0
 
--- Set every frame, so nothing else can quietly lift the limit.
-local function setKers(blocked)
-    local want = blocked and 'Disable' or 'Skip'
-    if want == 'Skip' and flag == nil then return end
-    local ok, controls = pcall(ac.overrideCarControls, 0)
-    if ok and controls then
-        controls.kers = ac.CarControlsInput.Flag[want]
-        flag = want
-    end
-end
-
 local function reset()
-    setKers(false)
     limit, gridPos, entry = nil, nil, nil
+    if status then status.alive = 0 end
 end
 if ac.onSessionStart then ac.onSessionStart(reset) end
 
@@ -88,7 +91,7 @@ local function ownGridPosition()
     return ahead + 1
 end
 
-local function publish(state, laps, seconds, minSpeed)
+local function publish(state, blocked, laps, seconds, minSpeed)
     if not status then return end
     beat = beat % 2000000000 + 1
     status.alive, status.state = beat, state
@@ -96,27 +99,32 @@ local function publish(state, laps, seconds, minSpeed)
     status.laps = laps or -1
     status.seconds = seconds and math.floor(seconds * 10 + 0.5) or -1
     status.minSpeed = minSpeed or 0
+    status.energyLimit = limit or 0
+    status.blocked = not not blocked
 end
 
 local function update(dt)
     local sim = ac.getSim()
     local car = ac.getCar(0)
     if not car or sim.isReplayActive then return end
-    if limit == nil then limit = ttbLimit() end
-    if limit <= 0 then setKers(false) publish(5) return end
+    if limit == nil then
+        limit = ttbLimit()
+        ac.log(string.format('Corsair TTB server rules dev17: %s, per-lap energy %.1f kJ', ac.getCarID(0) or '?', limit))
+    end
+    if limit <= 0 then publish(5, false) return end
 
     if NO_BOOST_IN_QUALIFYING and sim.raceSessionType == ac.SessionType.Qualify then
-        setKers(true) publish(4) return
+        publish(4, true) return
     end
     if sim.raceSessionType ~= ac.SessionType.Race or sim.isSessionFinished then
-        setKers(false) publish(6) return
+        publish(6, sim.raceSessionType == ac.SessionType.Race) return
     end
     if not sim.isSessionStarted then
         gridPos = ownGridPosition() or gridPos
-        setKers(false) publish(6) return
+        publish(6, true) return
     end
     gridPos = gridPos or ownGridPosition()
-    if not gridPos then setKers(false) publish(6) return end
+    if not gridPos then publish(6, true) return end
 
     if not entry then
         local rule = RULES[math.min(gridPos, #RULES)]
@@ -142,12 +150,12 @@ local function update(dt)
         and (1 - car.splinePosition) * sim.trackLengthM < math.max(5, car.speedKmh / 18)
     local yellow = NO_BOOST_UNDER_YELLOW and ac.FlagType and sim.raceFlagType == ac.FlagType.Caution
 
-    setKers(lapSpent or timeSpent or nearLine or yellow or car.isInPitlane or car.isRetired
-        or car.isRaceFinished or car.speedKmh < entry.speed or kj >= limit)
+    local blocked = lapSpent or timeSpent or nearLine or yellow or car.isInPitlane or car.isRetired
+        or car.isRaceFinished or car.speedKmh < entry.speed or kj >= limit
 
     local state = raceSpent and 3 or ((lapSpent or timeSpent) and 2 or 1)
     local secondsLeft = entry.seconds and math.max(0, entry.seconds - entry.elapsed) or nil
-    publish(state, entry.laps - entry.used, secondsLeft, entry.speed)
+    publish(state, blocked, entry.laps - entry.used, secondsLeft, entry.speed)
 end
 
 script = script or {}
